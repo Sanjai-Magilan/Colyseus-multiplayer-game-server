@@ -63,5 +63,10 @@ const server = defineServer({
   }
 });
 
+export const MAX_GAME_ROOMS = 4;
+
+// Register "game" room handler with a hard cap (keeping "my_room" for existing tests/loadtest)
+server.define("game", MyRoom, { maxRooms: MAX_GAME_ROOMS });
+
 export default server;
 

@@ -1,8 +1,9 @@
-import { Room, CloseCode } from "colyseus";
+import { Room, ServerError, ErrorCode, matchMaker } from "colyseus";
 import { MyRoomState } from "./schema/MyRoomState.js";
 
 export class MyRoom extends Room {
-  maxClients = 4;
+  maxClients = 2;
+  autoDispose = false;
   state = new MyRoomState();
 
   messages = {
@@ -14,31 +15,46 @@ export class MyRoom extends Room {
     },
   };
 
-  onCreate(options) {
+  async onCreate(options = {}) {
     /**
      * Called when a new room is created.
      */
+    if (options.maxRooms !== undefined) {
+      const activeRooms = await matchMaker.query({ name: this.roomName });
+      if (activeRooms.length >= options.maxRooms) {
+        throw new ServerError(
+          ErrorCode.MATCHMAKE_INVALID_CRITERIA,
+          `Maximum number of "${this.roomName}" rooms (${options.maxRooms}) reached`
+        );
+      }
+    }
+
+    const roomName = options.roomName || this.roomId;
+    await this.setMetadata({ roomName });
+    console.log(`Room created: ${roomName}`);
   }
 
   onJoin(client, options) {
     /**
      * Called when a client joins the room.
      */
-    console.log(client.sessionId, "joined!");
+    console.log(
+      `Client ${client.sessionId} joined room ${this.roomId} (${this.clients.length}/${this.maxClients})`
+    );
   }
 
   onLeave(client, code) {
     /**
      * Called when a client leaves the room.
      */
-    console.log(client.sessionId, "left!", code);
+    console.log(`Client ${client.sessionId} left room ${this.roomId}`);
   }
 
   onDispose() {
     /**
      * Called when the room is disposed.
      */
-    console.log("room", this.roomId, "disposing...");
+    console.log(`Room ${this.roomId} disposed`);
   }
 
 }
