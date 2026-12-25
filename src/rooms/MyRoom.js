@@ -1,4 +1,4 @@
-import { Room, ServerError, ErrorCode, matchMaker } from "colyseus";
+import { Room, CloseCode, ServerError, ErrorCode, matchMaker } from "colyseus";
 import { MyRoomState, ShipState, CannonballState } from "./schema/MyRoomState.js";
 
 export const ARENA_WIDTH = 1280;
@@ -20,6 +20,8 @@ export const TICK_RATE = 60;
 export const PATCH_RATE_MS = 50;
 /** Built-in Colyseus 0.18 rewind buffer duration (ms) snapshotted per patch. */
 export const REWIND_MAX_MS = 500;
+/** Reconnection grace window (seconds) for unconsented disconnects. */
+export const RECONNECTION_SECONDS = 20;
 const DEG_TO_RAD = Math.PI / 180;
 const BROADSIDE_OFFSETS = [-20, 0, 20];
 
@@ -50,6 +52,7 @@ export class MyRoom extends Room {
   nextCannonballId = 0;
   roundResetTimer = null;
   rewind = null;
+  reconnectionSeconds = RECONNECTION_SECONDS;
 
   messages = {
     yourMessageType: (client, message) => {
@@ -76,7 +79,7 @@ export class MyRoom extends Room {
 
     const roomName = options.roomName || this.roomId;
     this.state.roomName = roomName;
-    await this.setMetadata({ roomName });
+    await this.setMetadata(this.buildMetadata());
 
     this.onMessage("input", (client, payload) => this.handleInput(client, payload));
     this.onMessage("fire", (client, payload) => this.handleFire(client, payload));
@@ -132,15 +135,38 @@ export class MyRoom extends Room {
       this.state.phase = "playing";
     }
 
+    this.syncMetadata();
+
     console.log(
       `Client ${client.sessionId} joined room ${this.roomId} as ${team} (${this.clients.length}/${this.maxClients})`
     );
   }
 
-  onLeave(client, code) {
+  async onLeave(client, code) {
     /**
      * Called when a client leaves the room.
+     * In Colyseus 0.18, the second argument is a WebSocket CloseCode number
+     * (CloseCode.CONSENTED === 4000 for explicit client.leave()).
      */
+    const consented = code === CloseCode.CONSENTED;
+    const isActiveRoom =
+      code !== CloseCode.SERVER_SHUTDOWN &&
+      this.state.players.has(client.sessionId);
+
+    if (!consented && isActiveRoom) {
+      // Stop ship drift while waiting for the player to reconnect.
+      this.inputs.set(client.sessionId, { left: false, right: false, up: false });
+      try {
+        await this.allowReconnection(client, this.reconnectionSeconds);
+        // Reconnected within grace window: keep existing ShipState, team, HP, and score.
+        this.inputs.set(client.sessionId, { left: false, right: false, up: false });
+        console.log(`Client ${client.sessionId} reconnected to room ${this.roomId}`);
+        return;
+      } catch {
+        // Reconnection window expired or rejected; fall through to cleanup.
+      }
+    }
+
     this.clearCooldownTimers(client.sessionId);
     this.inputs.delete(client.sessionId);
     this.state.players.delete(client.sessionId);
@@ -149,6 +175,10 @@ export class MyRoom extends Room {
       this.clearRoundResetTimer();
       this.state.cannonballs.clear();
       this.state.phase = "waiting";
+    }
+
+    if (code !== CloseCode.SERVER_SHUTDOWN) {
+      this.syncMetadata();
     }
 
     console.log(`Client ${client.sessionId} left room ${this.roomId}`);
@@ -339,10 +369,12 @@ export class MyRoom extends Room {
     if (this.state.redW >= WINS_TO_MATCH || this.state.greenW >= WINS_TO_MATCH) {
       this.state.phase = "finished";
       this.state.winner = this.state.redW >= WINS_TO_MATCH ? "red" : "green";
+      this.syncMetadata();
       return;
     }
 
     this.state.phase = "round_over";
+    this.syncMetadata();
     this.clearRoundResetTimer();
     this.roundResetTimer = this.clock.setTimeout(() => {
       this.startNextRound();
@@ -369,11 +401,25 @@ export class MyRoom extends Room {
 
     if (this.state.players.size < 2) {
       this.state.phase = "waiting";
+      this.syncMetadata();
       return;
     }
 
     this.state.round += 1;
     this.state.phase = "playing";
+    this.syncMetadata();
+  }
+
+  buildMetadata() {
+    return {
+      roomName: this.state.roomName,
+      phase: this.state.phase,
+      playerCount: this.state.players.size,
+    };
+  }
+
+  syncMetadata() {
+    void this.setMetadata(this.buildMetadata());
   }
 
   scheduleCooldownReset(sessionId, side) {

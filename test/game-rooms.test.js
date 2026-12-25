@@ -580,4 +580,128 @@ describe("game rooms pre-creation, capacity cap, and persistence", () => {
       }
     });
   });
+
+  describe("reconnection & lobby room metadata", () => {
+    it("preserves ShipState on unconsented drop and restores control via reconnectionToken", async () => {
+      await precreateGameRooms();
+      const client1 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client1);
+      const client2 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client2);
+      await Promise.all([client1.waitForInitialState(), client2.waitForInitialState()]);
+
+      const localRoom = matchMaker.getLocalRoomById(client1.roomId);
+      const redShip = localRoom.state.players.get(client1.sessionId);
+      const originalSessionId = client1.sessionId;
+      const reconnectionToken = client1.reconnectionToken;
+
+      // Mutate ship HP and match score so we can verify full preservation across reconnect
+      redShip.hp = 6;
+      localRoom.state.redW = 1;
+
+      // Disable SDK auto-reconnect so we explicitly test reconnecting with reconnectionToken
+      if (client1.reconnection) {
+        client1.reconnection.enabled = false;
+      }
+
+      // Trigger unconsented drop (client.leave(false) closes socket without CONSENTED code)
+      await client1.leave(false);
+      connectedClients = connectedClients.filter((c) => c !== client1);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      // Ship, team, HP, score, and phase stay intact during the 20s grace window
+      assert.strictEqual(localRoom.state.players.has(originalSessionId), true);
+      assert.strictEqual(localRoom.state.players.get(originalSessionId)?.team, "red");
+      assert.strictEqual(localRoom.state.players.get(originalSessionId)?.hp, 6);
+      assert.strictEqual(localRoom.state.redW, 1);
+      assert.strictEqual(localRoom.state.phase, "playing");
+
+      // Reconnect using the saved reconnectionToken
+      const reconnected = await colyseus.sdk.reconnect(reconnectionToken);
+      connectedClients.push(reconnected);
+      await reconnected.waitForInitialState();
+
+      assert.strictEqual(reconnected.sessionId, originalSessionId);
+      assert.strictEqual(reconnected.state.players.get(originalSessionId)?.team, "red");
+      assert.strictEqual(reconnected.state.players.get(originalSessionId)?.hp, 6);
+      assert.strictEqual(reconnected.state.redW, 1);
+      assert.strictEqual(reconnected.state.phase, "playing");
+
+      // Confirm reconnected client controls the same ship
+      const angleBefore = localRoom.state.players.get(originalSessionId).angle;
+      reconnected.send("input", { right: true });
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      localRoom.stepSimulation(0.2);
+      assert.ok(localRoom.state.players.get(originalSessionId).angle > angleBefore);
+    });
+
+    it("immediately removes ShipState and flips phase back to waiting on consented leave", async () => {
+      await precreateGameRooms();
+      const client1 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client1);
+      const client2 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client2);
+      await Promise.all([client1.waitForInitialState(), client2.waitForInitialState()]);
+
+      const localRoom = matchMaker.getLocalRoomById(client1.roomId);
+      assert.strictEqual(localRoom.state.phase, "playing");
+      assert.strictEqual(localRoom.state.players.size, 2);
+
+      // Consented leave (default true) must clean up immediately without waiting 20s
+      await client1.leave();
+      connectedClients = connectedClients.filter((c) => c !== client1);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      assert.strictEqual(localRoom.state.players.has(client1.sessionId), false);
+      assert.strictEqual(localRoom.state.players.size, 1);
+      assert.strictEqual(localRoom.state.phase, "waiting");
+    });
+
+    it("keeps room metadata (roomName, phase, playerCount) updated for lobby listing", async () => {
+      await precreateGameRooms();
+
+      // Initial pre-created lobby rooms: 0/2 - waiting
+      let rooms = await getGameRooms();
+      assert.strictEqual(rooms.length, MAX_GAME_ROOMS);
+      for (const room of rooms) {
+        assert.ok(EXPECTED_ROOM_NAMES.includes(room.metadata?.roomName));
+        assert.strictEqual(room.metadata?.phase, "waiting");
+        assert.strictEqual(room.metadata?.playerCount, 0);
+      }
+
+      // 1/2 - waiting after first player joins
+      const client1 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client1);
+      await client1.waitForInitialState();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      rooms = await getGameRooms();
+      let activeRoom = rooms.find((room) => room.roomId === client1.roomId);
+      assert.ok(activeRoom);
+      assert.ok(EXPECTED_ROOM_NAMES.includes(activeRoom.metadata?.roomName));
+      assert.strictEqual(activeRoom.metadata?.phase, "waiting");
+      assert.strictEqual(activeRoom.metadata?.playerCount, 1);
+
+      // 2/2 - playing after second player joins
+      const client2 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client2);
+      await client2.waitForInitialState();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      rooms = await getGameRooms();
+      activeRoom = rooms.find((room) => room.roomId === client1.roomId);
+      assert.strictEqual(activeRoom.metadata?.phase, "playing");
+      assert.strictEqual(activeRoom.metadata?.playerCount, 2);
+
+      // 1/2 - waiting after one player leaves explicitly
+      await client2.leave();
+      connectedClients = connectedClients.filter((c) => c !== client2);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      rooms = await getGameRooms();
+      activeRoom = rooms.find((room) => room.roomId === client1.roomId);
+      assert.strictEqual(activeRoom.metadata?.phase, "waiting");
+      assert.strictEqual(activeRoom.metadata?.playerCount, 1);
+    });
+  });
 });
