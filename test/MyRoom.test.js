@@ -23,6 +23,27 @@ describe("testing your Colyseus app", () => {
     // make your assertions
     assert.strictEqual(client1.sessionId, room.clients[0].sessionId);
 
-    assert.deepStrictEqual(client1.state.toJSON(), { mySynchronizedProperty: "Hello world" });
+    assert.deepStrictEqual(client1.state.toJSON(), {
+      roomName: room.roomId,
+      phase: "waiting",
+      round: 1,
+      redW: 0,
+      greenW: 0,
+      winner: "",
+      players: {
+        [client1.sessionId]: {
+          sessionId: client1.sessionId,
+          team: "red",
+          x: 200,
+          y: 360,
+          angle: 0,
+          hp: 10,
+          fireLeftReady: true,
+          fireRightReady: true,
+          alive: true,
+        },
+      },
+      cannonballs: {},
+    });
   });
 });

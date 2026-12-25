@@ -164,4 +164,104 @@ describe("game rooms pre-creation, capacity cap, and persistence", () => {
       }
     });
   });
+
+  describe("state sync schema", () => {
+    it("syncs roomName into state.roomName", async () => {
+      await precreateGameRooms();
+
+      const client = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client);
+      await client.waitForInitialState();
+
+      const localRoom = matchMaker.getLocalRoomById(client.roomId);
+      assert.strictEqual(localRoom.state.roomName, localRoom.metadata.roomName);
+      assert.strictEqual(client.state.roomName, localRoom.metadata.roomName);
+      assert.strictEqual(client.state.phase, "waiting");
+      assert.strictEqual(client.state.round, 1);
+      assert.strictEqual(client.state.redW, 0);
+      assert.strictEqual(client.state.greenW, 0);
+      assert.strictEqual(client.state.winner, "");
+      assert.strictEqual(client.state.cannonballs.size, 0);
+    });
+
+    it("assigns red then green, spawns at distinct coordinates, and flips phase to playing at 2/2", async () => {
+      await precreateGameRooms();
+
+      const client1 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client1);
+      await client1.waitForInitialState();
+
+      const localRoom = matchMaker.getLocalRoomById(client1.roomId);
+      assert.strictEqual(localRoom.state.phase, "waiting");
+      assert.strictEqual(client1.state.phase, "waiting");
+
+      const ship1 = localRoom.state.players.get(client1.sessionId);
+      assert.ok(ship1);
+      assert.strictEqual(ship1.sessionId, client1.sessionId);
+      assert.strictEqual(ship1.team, "red");
+      assert.strictEqual(ship1.hp, 10);
+      assert.strictEqual(ship1.fireLeftReady, true);
+      assert.strictEqual(ship1.fireRightReady, true);
+      assert.strictEqual(ship1.alive, true);
+
+      const client2 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client2);
+      await client2.waitForInitialState();
+      assert.strictEqual(client2.roomId, client1.roomId);
+
+      const ship2 = localRoom.state.players.get(client2.sessionId);
+      assert.ok(ship2);
+      assert.strictEqual(ship2.sessionId, client2.sessionId);
+      assert.strictEqual(ship2.team, "green");
+      assert.notStrictEqual(ship1.x, ship2.x);
+      assert.strictEqual(localRoom.state.phase, "playing");
+
+      // Wait for patch propagation to client1
+      await localRoom.waitForNextPatch();
+      assert.strictEqual(client1.state.phase, "playing");
+      assert.strictEqual(client2.state.phase, "playing");
+      assert.strictEqual(client1.state.players.get(client1.sessionId)?.team, "red");
+      assert.strictEqual(client1.state.players.get(client2.sessionId)?.team, "green");
+      assert.strictEqual(client2.state.players.get(client1.sessionId)?.team, "red");
+      assert.strictEqual(client2.state.players.get(client2.sessionId)?.team, "green");
+    });
+
+    it("removes departing player ShipState, flips phase back to waiting, and reassigns the freed team on rejoin", async () => {
+      await precreateGameRooms();
+
+      const client1 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client1);
+      const client2 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client2);
+      await Promise.all([client1.waitForInitialState(), client2.waitForInitialState()]);
+
+      const localRoom = matchMaker.getLocalRoomById(client1.roomId);
+      assert.strictEqual(localRoom.state.phase, "playing");
+      assert.strictEqual(localRoom.state.players.size, 2);
+
+      // Remove red player (client1) while green player (client2) stays
+      await client1.leave();
+      connectedClients = connectedClients.filter((c) => c !== client1);
+      await localRoom.waitForNextPatch();
+
+      assert.strictEqual(localRoom.state.players.has(client1.sessionId), false);
+      assert.strictEqual(localRoom.state.players.size, 1);
+      assert.strictEqual(localRoom.state.players.get(client2.sessionId)?.team, "green");
+      assert.strictEqual(localRoom.state.phase, "waiting");
+      assert.strictEqual(client2.state.players.has(client1.sessionId), false);
+      assert.strictEqual(client2.state.phase, "waiting");
+
+      // A new player joining the same room should receive the freed "red" team
+      const client3 = await colyseus.sdk.joinById(localRoom.roomId);
+      connectedClients.push(client3);
+      await client3.waitForInitialState();
+      await localRoom.waitForNextPatch();
+
+      assert.strictEqual(localRoom.state.players.get(client3.sessionId)?.team, "red");
+      assert.strictEqual(localRoom.state.players.get(client2.sessionId)?.team, "green");
+      assert.strictEqual(localRoom.state.phase, "playing");
+      assert.strictEqual(client2.state.phase, "playing");
+      assert.strictEqual(client3.state.phase, "playing");
+    });
+  });
 });
