@@ -1,5 +1,5 @@
 /**
- * Ships of War — Colyseus 0.18 Client Integration Helper (GDevelop / JS SDK)
+ * Ships of War — Colyseus 0.18 Client Integration Helper (GDevelop / Browser / JS SDK)
  *
  * Uses the standard Colyseus 0.18 `Callbacks.get(room)` API (re-exported from
  * `@colyseus/sdk` and `@colyseus/schema`) to subscribe to schema updates and
@@ -9,52 +9,95 @@
  * - The server runs a fixed 60 Hz accumulator (`setFixedTimestep`), broadcasts
  *   snapshots at 20 Hz (`patchRate = 50ms`), and records ship positions with
  *   `allowRewindState({ maxRewindMs: 500 })`.
- * - Because clients currently send JSON `"input"` / `"fire"` messages (easy to
- *   wire in GDevelop JS events), this helper uses snapshot interpolation and
- *   shortest-arc degree lerping. Upgrading to `@colyseus/sdk`'s `Predict` /
- *   `Reconciler` or `rewind.lastSeenBy(sid)` later requires declaring a flat
- *   input Schema with `room.defineInput(InputSchema)` on the server.
+ * - Because clients send JSON `"input"` / `"fire"` messages (easy to wire in
+ *   GDevelop JS events), this helper uses snapshot interpolation and shortest-arc
+ *   degree lerping. Upgrading to `@colyseus/sdk`'s `Predict` / `Reconciler` or
+ *   `rewind.lastSeenBy(sid)` later requires declaring a flat input Schema with
+ *   `room.defineInput(InputSchema)` on the server.
  *
- * Example usage in a GDevelop JS Code Event (or browser app):
+ * ---------------------------------------------------------------------------
+ * GDevelop JavaScript Event-Sheet Quickstart
+ * ---------------------------------------------------------------------------
  *
- *   import { Client } from "@colyseus/sdk";
- *   import { createShipsOfWarSync } from "./shipsOfWarClient.js";
+ * // 1) At scene start (once): Login -> List Rooms -> Join existing Room-1..Room-4
+ * import {
+ *   loginGuest,
+ *   fetchRooms,
+ *   connectToGame,
+ *   reconnect,
+ *   createShipsOfWarSync,
+ *   getShipAnimationState,
+ * } from "./shipsOfWarClient.js";
  *
- *   const client = new Client("ws://localhost:2567");
- *   const room = await client.joinOrCreate("game");
- *   const sync = createShipsOfWarSync(room, {
- *     onShipAdded(sessionId, visual) { // spawn GDevelop ship sprite },
- *     onShipRemoved(sessionId) { // delete GDevelop ship sprite },
- *     onCannonballAdded(id, visual) { // spawn GDevelop cannonball sprite },
- *     onCannonballRemoved(id) { // delete GDevelop cannonball sprite },
- *     onPhaseChange(phase) { // update HUD / round banner },
- *     onScoreChange({ round, redW, greenW, winner }) { // update scoreboard },
- *   });
+ * const { token } = await loginGuest("http://localhost:2567", "Captain");
+ * const rooms = await fetchRooms("http://localhost:2567");
+ * const openRoom = rooms.find((r) => !r.locked);
+ * const room = await connectToGame("http://localhost:2567", {
+ *   token,
+ *   roomId: openRoom?.roomId, // or omit to auto-join any open "game" room
+ * });
+ * const sync = createShipsOfWarSync(room, {
+ *   onShipAdded(sessionId, visual) { // create Red or Green sprite },
+ *   onShipRemoved(sessionId) { // delete sprite matching sessionId },
+ *   onCannonballAdded(id, visual) { // create Cannon_ball sprite },
+ *   onCannonballRemoved(id) { // delete Cannon_ball sprite matching id },
+ *   onPhaseChange(phase) { // update HUD / round banner },
+ *   onScoreChange({ round, redW, greenW, winner }) { // update scoreboard },
+ * });
  *
- *   // Every frame (e.g. GDevelop dt = runtimeScene.getElapsedTime() / 1000):
- *   sync.update(dt);
- *   for (const [sessionId, ship] of sync.ships) {
- *     // Apply ship.x, ship.y, ship.angle (already in GDevelop degrees!)
+ * // On unexpected drop, reconnect with the saved token:
+ * // const restoredRoom = await reconnect("http://localhost:2567", room.reconnectionToken);
+ *
+ * // 2) Every frame (GDevelop dt = runtimeScene.getElapsedTime() / 1000):
+ * sync.update(dt);
+ *
+ * for (const [, ship] of sync.ships) {
+ *   const obj = ship.team === "red" ? redShipObj : greenShipObj;
+ *   obj.setX(ship.x);
+ *   obj.setY(ship.y);
+ *   obj.setAngle(ship.angle); // Already in GDevelop degrees [0, 360)!
+ *   // HP animation state: normal (>= 7), damage1 (4..6), damage2 (1..3), dead (<= 0)
+ *   obj.setAnimationName(getShipAnimationState(ship.hp));
+ * }
+ *
+ * for (const [id, ball] of sync.cannonballs) {
+ *   const ballObj = cannonballObjs.get(id);
+ *   if (ballObj) {
+ *     ballObj.setX(ball.x);
+ *     ballObj.setY(ball.y);
  *   }
- *   for (const [id, ball] of sync.cannonballs) {
- *     // Apply ball.x, ball.y
- *   }
+ * }
  *
- *   // On input changes / button presses:
- *   sync.sendInput({ left, right, up });
- *   sync.sendFire("left"); // or "right"
- *
- *   // On scene exit:
- *   sync.dispose();
+ * // 3) Send controls / fire broadsides / clean up on scene exit:
+ * sync.sendInput({ left, right, up });
+ * sync.sendFire("left"); // or "right"
+ * // sync.dispose();
  */
 
-import { Callbacks } from "@colyseus/sdk";
+import { Client, Callbacks } from "@colyseus/sdk";
 
 const DEFAULT_LERP_RATE = 14; // Higher = snappier tracking, lower = smoother
 const DEFAULT_SNAP_DISTANCE = 200; // Teleport threshold (e.g., round reset to spawn)
 
+let savedSession = null;
+let lastReconnectionToken = null;
+
 function lerp(current, target, alpha) {
   return current + (target - current) * alpha;
+}
+
+function toHttpUrl(serverUrl) {
+  const normalized = String(serverUrl || "http://localhost:2567").trim().replace(/\/+$/, "");
+  if (normalized.startsWith("wss://")) return `https://${normalized.slice(6)}`;
+  if (normalized.startsWith("ws://")) return `http://${normalized.slice(5)}`;
+  return normalized;
+}
+
+function toWsUrl(serverUrl) {
+  const normalized = String(serverUrl || "http://localhost:2567").trim().replace(/\/+$/, "");
+  if (normalized.startsWith("https://")) return `wss://${normalized.slice(8)}`;
+  if (normalized.startsWith("http://")) return `ws://${normalized.slice(7)}`;
+  return normalized;
 }
 
 /**
@@ -64,6 +107,134 @@ function lerp(current, target, alpha) {
 export function lerpAngleDeg(current, target, alpha) {
   const delta = ((target - current + 540) % 360) - 180;
   return (((current + delta * alpha) % 360) + 360) % 360;
+}
+
+/**
+ * Map authoritative ship HP to GDevelop sprite animation name:
+ *   normal: >= 7, damage1: 4..6, damage2: 1..3, dead: <= 0
+ */
+export function getShipAnimationState(hp) {
+  if (hp <= 0) return "dead";
+  if (hp <= 3) return "damage2";
+  if (hp <= 6) return "damage1";
+  return "normal";
+}
+
+/** Returns the cached `{ token, player }` session from `loginGuest()`, or null. */
+export function getSession() {
+  return savedSession ? { ...savedSession, player: { ...savedSession.player } } : null;
+}
+
+/** Clears the cached guest session. */
+export function clearSession() {
+  savedSession = null;
+}
+
+/** Returns the most recent `room.reconnectionToken` saved by `connectToGame()`/`reconnect()`. */
+export function getLastReconnectionToken() {
+  return lastReconnectionToken;
+}
+
+/**
+ * Authenticate as a guest player via `POST /api/auth/guest`.
+ * Stores `{ token, player }` in memory and returns it.
+ */
+export async function loginGuest(serverUrl, displayName = "Guest") {
+  const httpUrl = toHttpUrl(serverUrl);
+  const response = await fetch(`${httpUrl}/api/auth/guest`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ displayName }),
+  });
+
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok || !data?.token || !data?.player) {
+    const message = data?.error || data?.message || `Guest login failed (HTTP ${response.status})`;
+    throw new Error(message);
+  }
+
+  savedSession = { token: data.token, player: data.player };
+  return getSession();
+}
+
+/**
+ * Query active `"game"` rooms (Room-1..Room-4) from `GET /api/rooms`
+ * with `{ roomId, roomName, phase, playerCount, maxClients, locked }`.
+ */
+export async function fetchRooms(serverUrl) {
+  const httpUrl = toHttpUrl(serverUrl);
+  const response = await fetch(`${httpUrl}/api/rooms`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok || !Array.isArray(data?.rooms)) {
+    const message = data?.error || data?.message || `Failed to fetch rooms (HTTP ${response.status})`;
+    throw new Error(message);
+  }
+
+  return data.rooms;
+}
+
+/**
+ * Join an existing `"game"` room (never creates a 5th room).
+ * Saves `room.reconnectionToken` for `reconnect()`.
+ */
+export async function connectToGame(serverUrl, { token, roomId, roomName } = {}) {
+  const client = new Client(toWsUrl(serverUrl));
+  const joinOptions = {};
+
+  if (token !== undefined) {
+    joinOptions.token = token;
+  } else if (savedSession?.token) {
+    joinOptions.token = savedSession.token;
+  }
+
+  let targetRoomId = roomId;
+  if (!targetRoomId && roomName) {
+    const rooms = await fetchRooms(serverUrl);
+    const match = rooms.find((r) => r.roomName === roomName);
+    if (!match) {
+      throw new Error(`Room "${roomName}" not found`);
+    }
+    if (match.locked || match.playerCount >= match.maxClients) {
+      throw new Error(`Room "${roomName}" is full`);
+    }
+    targetRoomId = match.roomId;
+  }
+
+  const room = targetRoomId
+    ? await client.joinById(targetRoomId, joinOptions)
+    : await client.join("game", joinOptions);
+
+  lastReconnectionToken = room.reconnectionToken || null;
+  return room;
+}
+
+/**
+ * Reconnect to a previously joined room using a saved `reconnectionToken`.
+ */
+export async function reconnect(serverUrl, reconnectionToken = lastReconnectionToken) {
+  if (!reconnectionToken) {
+    throw new Error("No reconnectionToken available");
+  }
+  const client = new Client(toWsUrl(serverUrl));
+  const room = await client.reconnect(reconnectionToken);
+  lastReconnectionToken = room.reconnectionToken || reconnectionToken;
+  return room;
 }
 
 export function createShipsOfWarSync(room, handlers = {}, options = {}) {
@@ -139,6 +310,7 @@ export function createShipsOfWarSync(room, handlers = {}, options = {}) {
         targetY: ship.y,
         targetAngle: ship.angle,
         hp: ship.hp,
+        animationState: getShipAnimationState(ship.hp),
         fireLeftReady: ship.fireLeftReady,
         fireRightReady: ship.fireRightReady,
         alive: ship.alive,
@@ -155,6 +327,7 @@ export function createShipsOfWarSync(room, handlers = {}, options = {}) {
           visual.targetY = ship.y;
           visual.targetAngle = ship.angle;
           visual.hp = ship.hp;
+          visual.animationState = getShipAnimationState(ship.hp);
           visual.fireLeftReady = ship.fireLeftReady;
           visual.fireRightReady = ship.fireRightReady;
           visual.alive = ship.alive;

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
+import express from "express";
 import {
   defineServer,
   defineRoom,
@@ -93,6 +95,21 @@ export function createServer() {
         return { entries: await gameData.getLeaderboard(20) };
       }),
 
+      api_rooms: createEndpoint("/api/rooms", { method: "GET" }, async () => {
+        const rooms = await matchMaker.query({ name: "game" });
+        const list = rooms
+          .map((room) => ({
+            roomId: room.roomId,
+            roomName: room.metadata?.roomName || room.roomId,
+            phase: room.metadata?.phase || "waiting",
+            playerCount: room.metadata?.playerCount ?? room.clients ?? 0,
+            maxClients: room.maxClients ?? 2,
+            locked: Boolean(room.locked),
+          }))
+          .sort((a, b) => a.roomName.localeCompare(b.roomName));
+        return { rooms: list };
+      }),
+
       api_player_me: createEndpoint(
         "/api/players/me",
         { method: "GET", use: [auth.middleware()] },
@@ -114,6 +131,23 @@ export function createServer() {
       app.get("/hi", (req, res) => {
         res.send("It's time to kick ass and chew bubblegum!");
       });
+
+      // Local browser smoke-test client (served before the "/" playground catch-all)
+      const clientDir = path.resolve(process.cwd(), "client");
+      const sdkBundlePath = path.resolve(
+        process.cwd(),
+        "node_modules/@colyseus/sdk/dist/colyseus.js"
+      );
+      app.get("/client/vendor/colyseus.js", (req, res) => {
+        res.sendFile(sdkBundlePath);
+      });
+      app.get("/client/sdk.mjs", (req, res) => {
+        res.type("application/javascript").send(
+          "const { Client, Callbacks, CloseCode, ErrorCode, ServerError, MatchMakeError } = globalThis.Colyseus;\n" +
+          "export { Client, Callbacks, CloseCode, ErrorCode, ServerError, MatchMakeError };\n"
+        );
+      });
+      app.use("/client", express.static(clientDir));
 
       /**
        * Use @colyseus/monitor

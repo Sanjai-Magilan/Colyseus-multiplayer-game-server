@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ships of War — Local Smoke Test</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #0b1726;
+      color: #e6eef8;
+    }
+    h1 {
+      margin: 0 0 12px;
+      font-size: 20px;
+    }
+    .bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    input, button {
+      background: #162942;
+      color: #e6eef8;
+      border: 1px solid #2e4c73;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 14px;
+    }
+    button {
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) {
+      background: #224066;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .rooms {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .room-card {
+      background: #122338;
+      border: 1px solid #28466b;
+      border-radius: 8px;
+      padding: 8px 12px;
+      min-width: 170px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .hud {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      background: #122338;
+      border: 1px solid #28466b;
+      border-radius: 8px;
+      padding: 8px 12px;
+      margin-bottom: 10px;
+      font-size: 14px;
+    }
+    .status {
+      font-size: 13px;
+      color: #9ec5ff;
+      margin-bottom: 8px;
+      min-height: 18px;
+    }
+    canvas {
+      width: 100%;
+      max-width: 1280px;
+      height: auto;
+      display: block;
+      background: radial-gradient(circle at 50% 50%, #15406b, #0c233d);
+      border: 2px solid #2e4c73;
+      border-radius: 8px;
+    }
+    .controls {
+      margin-top: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      font-size: 13px;
+      color: #b7c9e2;
+    }
+  </style>
+  <script src="/client/vendor/colyseus.js"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "@colyseus/sdk": "/client/sdk.mjs"
+      }
+    }
+  </script>
+</head>
+<body>
+  <h1>Ships of War — Local Browser Smoke Test</h1>
+
+  <div class="bar">
+    <label>Server: <input id="serverUrl" size="24" /></label>
+    <label>Name: <input id="displayName" value="Captain" size="14" /></label>
+    <button id="loginBtn">Login as Guest</button>
+    <button id="refreshBtn">Refresh Rooms</button>
+    <button id="reconnectBtn" disabled>Reconnect</button>
+    <button id="leaveBtn" disabled>Leave Room</button>
+    <span id="authInfo">Not logged in</span>
+  </div>
+
+  <div id="rooms" class="rooms"></div>
+  <div id="status" class="status">Open 2 tabs, login as guest in each, and join the same room.</div>
+
+  <div class="hud">
+    <span>Room: <strong id="hudRoom">—</strong></span>
+    <span>Phase: <strong id="hudPhase">—</strong></span>
+    <span>Round: <strong id="hudRound">1</strong></span>
+    <span>Score: <strong id="hudScore">Red 0 – 0 Green</strong></span>
+    <span>Winner: <strong id="hudWinner">—</strong></span>
+    <span>My Team: <strong id="hudTeam">—</strong></span>
+    <span>Red HP: <strong id="hudRedHp">—</strong></span>
+    <span>Green HP: <strong id="hudGreenHp">—</strong></span>
+    <span>Cannons: <strong id="hudCannons">L:— R:—</strong></span>
+  </div>
+
+  <canvas id="arena" width="1280" height="720"></canvas>
+
+  <div class="controls">
+    <button id="fireLeftBtn" disabled>Fire Left (LMB)</button>
+    <button id="fireRightBtn" disabled>Fire Right (RMB)</button>
+    <span>Steer: <strong>Left / Right / Up</strong> arrows &bull; Broadside: Left/Right click on canvas or buttons</span>
+  </div>
+
+  <script type="module">
+    import {
+      loginGuest,
+      fetchRooms,
+      connectToGame,
+      reconnect,
+      createShipsOfWarSync,
+    } from "./shipsOfWarClient.js";
+
+    const ARENA_W = 1280;
+    const ARENA_H = 720;
+    const DEG_TO_RAD = Math.PI / 180;
+
+    const $ = (id) => document.getElementById(id);
+    const serverUrlInput = $("serverUrl");
+    serverUrlInput.value = window.location.origin;
+
+    const canvas = $("arena");
+    const ctx = canvas.getContext("2d");
+
+    let session = null;
+    let room = null;
+    let sync = null;
+    let lastInputKey = "";
+    const keys = { left: false, right: false, up: false };
+
+    function setStatus(message, isError = false) {
+      const el = $("status");
+      el.textContent = message;
+      el.style.color = isError ? "#ff8a8a" : "#9ec5ff";
+    }
+
+    function updateButtons() {
+      $("leaveBtn").disabled = !room;
+      $("fireLeftBtn").disabled = !room;
+      $("fireRightBtn").disabled = !room;
+      $("reconnectBtn").disabled = !room && !savedToken;
+    }
+
+    let savedToken = null;
+
+    function attachRoom(joinedRoom) {
+      if (sync) {
+        sync.dispose();
+        sync = null;
+      }
+      room = joinedRoom;
+      savedToken = room.reconnectionToken || savedToken;
+      lastInputKey = "";
+
+      sync = createShipsOfWarSync(room, {
+        onPhaseChange(phase) {
+          $("hudPhase").textContent = phase;
+        },
+        onScoreChange({ round, redW, greenW, winner }) {
+          $("hudRound").textContent = String(round);
+          $("hudScore").textContent = `Red ${redW} – ${greenW} Green`;
+          $("hudWinner").textContent = winner || "—";
+        },
+      });
+
+      $("hudRoom").textContent = room.state?.roomName || room.roomId;
+      $("hudPhase").textContent = room.state?.phase || "waiting";
+
+      room.onLeave(() => {
+        setStatus("Disconnected from room. Click Reconnect if this was an unconsented drop.");
+        room = null;
+        updateButtons();
+      });
+
+      updateButtons();
+    }
+
+    async function refreshRooms() {
+      try {
+        const rooms = await fetchRooms(serverUrlInput.value);
+        const container = $("rooms");
+        container.innerHTML = "";
+
+        for (const r of rooms) {
+          const card = document.createElement("div");
+          card.className = "room-card";
+
+          const title = document.createElement("strong");
+          title.textContent = r.roomName;
+
+          const meta = document.createElement("span");
+          meta.textContent = `${r.playerCount}/${r.maxClients} - ${r.phase}`;
+
+          const joinBtn = document.createElement("button");
+          joinBtn.textContent = r.locked ? "Full" : "Join";
+          joinBtn.disabled = Boolean(r.locked || r.playerCount >= r.maxClients || !session);
+          joinBtn.addEventListener("click", async () => {
+            try {
+              const joined = await connectToGame(serverUrlInput.value, {
+                token: session.token,
+                roomId: r.roomId,
+              });
+              attachRoom(joined);
+              setStatus(`Joined ${r.roomName} (${joined.sessionId})`);
+              await refreshRooms();
+            } catch (err) {
+              setStatus(`Join failed: ${err.message}`, true);
+            }
+          });
+
+          card.append(title, meta, joinBtn);
+          container.append(card);
+        }
+      } catch (err) {
+        setStatus(`Room list error: ${err.message}`, true);
+      }
+    }
+
+    $("loginBtn").addEventListener("click", async () => {
+      try {
+        const name = $("displayName").value.trim() || "Guest";
+        session = await loginGuest(serverUrlInput.value, name);
+        $("authInfo").textContent = `Logged in: ${session.player.displayName} (${session.player.id.slice(0, 12)}…)`;
+        setStatus("Logged in as guest. Choose a room below.");
+        await refreshRooms();
+      } catch (err) {
+        setStatus(`Login failed: ${err.message}`, true);
+      }
+    });
+
+    $("refreshBtn").addEventListener("click", refreshRooms);
+
+    $("reconnectBtn").addEventListener("click", async () => {
+      try {
+        const restored = await reconnect(serverUrlInput.value, savedToken);
+        attachRoom(restored);
+        setStatus(`Reconnected as ${restored.sessionId}`);
+      } catch (err) {
+        setStatus(`Reconnect failed: ${err.message}`, true);
+      }
+    });
+
+    $("leaveBtn").addEventListener("click", async () => {
+      if (!room) return;
+      const current = room;
+      room = null;
+      savedToken = null;
+      if (sync) {
+        sync.dispose();
+        sync = null;
+      }
+      await current.leave(true);
+      $("hudRoom").textContent = "—";
+      $("hudPhase").textContent = "—";
+      $("hudTeam").textContent = "—";
+      updateButtons();
+      setStatus("Left room.");
+      await refreshRooms();
+    });
+
+    function pushInput() {
+      if (!sync) return;
+      const key = `${keys.left ? 1 : 0}${keys.right ? 1 : 0}${keys.up ? 1 : 0}`;
+      if (key === lastInputKey) return;
+      lastInputKey = key;
+      sync.sendInput(keys);
+    }
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft") { keys.left = true; pushInput(); e.preventDefault(); }
+      if (e.key === "ArrowRight") { keys.right = true; pushInput(); e.preventDefault(); }
+      if (e.key === "ArrowUp") { keys.up = true; pushInput(); e.preventDefault(); }
+    });
+
+    window.addEventListener("keyup", (e) => {
+      if (e.key === "ArrowLeft") { keys.left = false; pushInput(); }
+      if (e.key === "ArrowRight") { keys.right = false; pushInput(); }
+      if (e.key === "ArrowUp") { keys.up = false; pushInput(); }
+    });
+
+    $("fireLeftBtn").addEventListener("click", () => sync?.sendFire("left"));
+    $("fireRightBtn").addEventListener("click", () => sync?.sendFire("right"));
+
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("mousedown", (e) => {
+      if (!sync) return;
+      if (e.button === 0) sync.sendFire("left");
+      if (e.button === 2) sync.sendFire("right");
+    });
+
+    function drawShip(ship, isMe) {
+      ctx.save();
+      ctx.translate(ship.x, ship.y);
+
+      // Ship hull oriented in GDevelop degrees (forward is angle + 90 deg)
+      ctx.save();
+      ctx.rotate((ship.angle + 90) * DEG_TO_RAD);
+
+      const baseColor = ship.team === "red" ? "#e05252" : "#3bc472";
+      const alpha = ship.alive ? 1 : 0.35;
+      ctx.globalAlpha = alpha;
+
+      ctx.fillStyle = baseColor;
+      ctx.strokeStyle = isMe ? "#ffd966" : "#ffffff";
+      ctx.lineWidth = isMe ? 3 : 1.5;
+
+      ctx.beginPath();
+      ctx.moveTo(28, 0);
+      ctx.lineTo(-18, -16);
+      ctx.lineTo(-24, 0);
+      ctx.lineTo(-18, 16);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Damage indicator tint
+      if (ship.animationState === "damage1" || ship.animationState === "damage2") {
+        ctx.fillStyle = ship.animationState === "damage2" ? "rgba(0,0,0,0.45)" : "rgba(0,0,0,0.2)";
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // HP bar above ship
+      const barW = 48;
+      const pct = Math.max(0, Math.min(1, ship.hp / 10));
+      ctx.fillStyle = "rgba(0,0,0,0.6)";
+      ctx.fillRect(-barW / 2, -40, barW, 6);
+      ctx.fillStyle = pct > 0.5 ? "#57d97f" : pct > 0.25 ? "#f5b841" : "#f05a5a";
+      ctx.fillRect(-barW / 2, -40, barW * pct, 6);
+
+      ctx.fillStyle = "#e6eef8";
+      ctx.font = "11px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(`${ship.team}${isMe ? " (you)" : ""} • ${ship.animationState}`, 0, -45);
+      ctx.restore();
+    }
+
+    let lastTime = performance.now();
+    function frame(now) {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+
+      ctx.clearRect(0, 0, ARENA_W, ARENA_H);
+
+      // Subtle arena grid
+      ctx.strokeStyle = "rgba(255,255,255,0.06)";
+      ctx.lineWidth = 1;
+      for (let x = 80; x < ARENA_W; x += 80) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, ARENA_H);
+        ctx.stroke();
+      }
+      for (let y = 80; y < ARENA_H; y += 80) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(ARENA_W, y);
+        ctx.stroke();
+      }
+
+      if (sync && room) {
+        sync.update(dt);
+
+        let redHp = "—";
+        let greenHp = "—";
+        let myTeam = "—";
+        let cannonsText = "L:— R:—";
+
+        for (const [sid, ship] of sync.ships) {
+          const isMe = sid === room.sessionId;
+          if (ship.team === "red") redHp = String(ship.hp);
+          if (ship.team === "green") greenHp = String(ship.hp);
+          if (isMe) {
+            myTeam = ship.team;
+            cannonsText = `L:${ship.fireLeftReady ? "Ready" : "CD"} R:${ship.fireRightReady ? "Ready" : "CD"}`;
+          }
+          drawShip(ship, isMe);
+        }
+
+        for (const ball of sync.cannonballs.values()) {
+          ctx.fillStyle = ball.ownerTeam === "red" ? "#ffb3b3" : "#b3ffd0";
+          ctx.beginPath();
+          ctx.arc(ball.x, ball.y, 6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        $("hudTeam").textContent = myTeam;
+        $("hudRedHp").textContent = redHp;
+        $("hudGreenHp").textContent = greenHp;
+        $("hudCannons").textContent = cannonsText;
+      }
+
+      requestAnimationFrame(frame);
+    }
+
+    refreshRooms();
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>
