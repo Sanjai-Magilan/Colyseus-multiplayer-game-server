@@ -3,6 +3,14 @@ import { boot } from "@colyseus/testing";
 import { matchMaker } from "colyseus";
 
 import { createServer, MAX_GAME_ROOMS, precreateGameRooms } from "../src/app.config.js";
+import { CannonballState } from "../src/rooms/schema/MyRoomState.js";
+import {
+  ARENA_HEIGHT,
+  ARENA_WIDTH,
+  CANNONBALL_MAX_LIFE,
+  CANNONBALL_SPEED,
+  ROUND_OVER_DELAY_MS,
+} from "../src/rooms/MyRoom.js";
 
 const EXPECTED_ROOM_NAMES = ["Room-1", "Room-2", "Room-3", "Room-4"];
 
@@ -213,6 +221,8 @@ describe("game rooms pre-creation, capacity cap, and persistence", () => {
       assert.ok(ship2);
       assert.strictEqual(ship2.sessionId, client2.sessionId);
       assert.strictEqual(ship2.team, "green");
+      assert.strictEqual(ship1.angle, 0);
+      assert.strictEqual(ship2.angle, 180);
       assert.notStrictEqual(ship1.x, ship2.x);
       assert.strictEqual(localRoom.state.phase, "playing");
 
@@ -262,6 +272,214 @@ describe("game rooms pre-creation, capacity cap, and persistence", () => {
       assert.strictEqual(localRoom.state.phase, "playing");
       assert.strictEqual(client2.state.phase, "playing");
       assert.strictEqual(client3.state.phase, "playing");
+    });
+  });
+
+  describe("server authority (degrees, validation, cooldown, combat & rounds)", () => {
+    async function joinTwoPlayers() {
+      await precreateGameRooms();
+      const client1 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client1);
+      const client2 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client2);
+      await Promise.all([client1.waitForInitialState(), client2.waitForInitialState()]);
+      const localRoom = matchMaker.getLocalRoomById(client1.roomId);
+      return { localRoom, client1, client2 };
+    }
+
+    it("ignores/sanitizes malformed input and fire messages", async () => {
+      const { localRoom, client1 } = await joinTwoPlayers();
+      const ship1 = localRoom.state.players.get(client1.sessionId);
+
+      // Malformed input payloads (non-objects / arrays) should be ignored
+      client1.send("input", null);
+      client1.send("input", "left");
+      client1.send("input", 123);
+      client1.send("input", ["left"]);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      assert.deepStrictEqual(localRoom.inputs.get(client1.sessionId), {
+        left: false,
+        right: false,
+        up: false,
+      });
+
+      // Invalid field types inside an object should be sanitized to false
+      client1.send("input", { left: "yes", right: 1, up: {} });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      assert.deepStrictEqual(localRoom.inputs.get(client1.sessionId), {
+        left: false,
+        right: false,
+        up: false,
+      });
+
+      // Valid input still works and rotates/thrusts using GDevelop degrees
+      client1.send("input", { right: true, up: true });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.deepStrictEqual(localRoom.inputs.get(client1.sessionId), {
+        left: false,
+        right: true,
+        up: true,
+      });
+
+      const startX = ship1.x;
+      const startY = ship1.y;
+      const startAngle = ship1.angle;
+      localRoom.stepSimulation(0.5);
+      assert.ok(ship1.angle > startAngle, "right input should increase angle in degrees");
+      assert.ok(ship1.angle >= 0 && ship1.angle < 360);
+      assert.ok(ship1.x !== startX || ship1.y !== startY, "up input should move ship");
+      assert.ok(ship1.x >= 0 && ship1.x <= ARENA_WIDTH);
+      assert.ok(ship1.y >= 0 && ship1.y <= ARENA_HEIGHT);
+
+      // Malformed fire payloads must not spawn cannonballs or consume cooldown
+      client1.send("fire", null);
+      client1.send("fire", "up");
+      client1.send("fire", { side: "center" });
+      client1.send("fire", { side: 42 });
+      client1.send("fire", ["left"]);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      assert.strictEqual(localRoom.state.cannonballs.size, 0);
+      assert.strictEqual(ship1.fireLeftReady, true);
+      assert.strictEqual(ship1.fireRightReady, true);
+    });
+
+    it("spawns 3 cannonballs at speed 150 and enforces the 3000ms per-side cooldown", async () => {
+      const { localRoom, client1 } = await joinTwoPlayers();
+      const ship1 = localRoom.state.players.get(client1.sessionId);
+
+      // First left broadside spawns 3 cannonballs at ship.angle (0 deg -> +x)
+      client1.send("fire", { side: "left" });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      assert.strictEqual(localRoom.state.cannonballs.size, 3);
+      assert.strictEqual(ship1.fireLeftReady, false);
+      assert.strictEqual(ship1.fireRightReady, true);
+
+      for (const ball of localRoom.state.cannonballs.values()) {
+        assert.strictEqual(ball.ownerTeam, "red");
+        assert.strictEqual(ball.ownerSessionId, client1.sessionId);
+        const speed = Math.hypot(ball.vx, ball.vy);
+        assert.ok(Math.abs(speed - CANNONBALL_SPEED) < 0.001);
+        assert.ok(Math.abs(ball.vx - CANNONBALL_SPEED) < 0.001);
+        assert.ok(Math.abs(ball.vy) < 0.001);
+      }
+
+      // Immediate second left shot must be rejected by cooldown
+      client1.send("fire", { side: "left" });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.strictEqual(localRoom.state.cannonballs.size, 3);
+
+      // Right side is independent and still ready (angle + 180 = 180 deg -> -x)
+      client1.send("fire", { side: "right" });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.strictEqual(localRoom.state.cannonballs.size, 6);
+      assert.strictEqual(ship1.fireRightReady, false);
+
+      // Cannonballs expire once life >= CANNONBALL_MAX_LIFE
+      for (const ball of localRoom.state.cannonballs.values()) {
+        ball.life = CANNONBALL_MAX_LIFE - 0.01;
+      }
+      localRoom.stepSimulation(0.05);
+      assert.strictEqual(localRoom.state.cannonballs.size, 0);
+    });
+
+    it("handles enemy hit, prevents self-hit, and progresses round_over -> next round -> finished", async () => {
+      const { localRoom, client1, client2 } = await joinTwoPlayers();
+      const redShip = localRoom.state.players.get(client1.sessionId);
+      const greenShip = localRoom.state.players.get(client2.sessionId);
+
+      // Self-owned cannonball overlapping red ship must NOT hit red ship
+      localRoom.state.cannonballs.set(
+        "self_ball",
+        new CannonballState({
+          id: "self_ball",
+          ownerTeam: "red",
+          ownerSessionId: client1.sessionId,
+          x: redShip.x,
+          y: redShip.y,
+          vx: 0,
+          vy: 0,
+          life: 0,
+        })
+      );
+      localRoom.stepSimulation(0.016);
+      assert.strictEqual(redShip.hp, 10);
+      assert.strictEqual(localRoom.state.cannonballs.has("self_ball"), true);
+      localRoom.state.cannonballs.delete("self_ball");
+
+      // Enemy cannonball hitting green ship decrements hp by 1 and deletes the ball
+      localRoom.state.cannonballs.set(
+        "enemy_ball_1",
+        new CannonballState({
+          id: "enemy_ball_1",
+          ownerTeam: "red",
+          ownerSessionId: client1.sessionId,
+          x: greenShip.x,
+          y: greenShip.y,
+          vx: 0,
+          vy: 0,
+          life: 0,
+        })
+      );
+      localRoom.stepSimulation(0.016);
+      assert.strictEqual(greenShip.hp, 9);
+      assert.strictEqual(greenShip.alive, true);
+      assert.strictEqual(localRoom.state.cannonballs.has("enemy_ball_1"), false);
+
+      // Lethal hit destroys green ship, awards redW = 1, enters round_over
+      greenShip.hp = 1;
+      localRoom.state.cannonballs.set(
+        "lethal_1",
+        new CannonballState({
+          id: "lethal_1",
+          ownerTeam: "red",
+          ownerSessionId: client1.sessionId,
+          x: greenShip.x,
+          y: greenShip.y,
+          vx: 0,
+          vy: 0,
+          life: 0,
+        })
+      );
+      localRoom.stepSimulation(0.016);
+      assert.strictEqual(greenShip.hp, 0);
+      assert.strictEqual(greenShip.alive, false);
+      assert.strictEqual(localRoom.state.redW, 1);
+      assert.strictEqual(localRoom.state.greenW, 0);
+      assert.strictEqual(localRoom.state.phase, "round_over");
+      assert.strictEqual(localRoom.state.cannonballs.size, 0);
+
+      // Wait for round reset timer to start round 2
+      await new Promise((resolve) => setTimeout(resolve, ROUND_OVER_DELAY_MS + 100));
+      assert.strictEqual(localRoom.state.phase, "playing");
+      assert.strictEqual(localRoom.state.round, 2);
+      assert.strictEqual(greenShip.hp, 10);
+      assert.strictEqual(greenShip.alive, true);
+      assert.strictEqual(redShip.angle, 0);
+      assert.strictEqual(greenShip.angle, 180);
+
+      // Second lethal hit awards redW = 2, transitions to finished with winner = "red"
+      greenShip.hp = 1;
+      localRoom.state.cannonballs.set(
+        "lethal_2",
+        new CannonballState({
+          id: "lethal_2",
+          ownerTeam: "red",
+          ownerSessionId: client1.sessionId,
+          x: greenShip.x,
+          y: greenShip.y,
+          vx: 0,
+          vy: 0,
+          life: 0,
+        })
+      );
+      localRoom.stepSimulation(0.016);
+      assert.strictEqual(localRoom.state.redW, 2);
+      assert.strictEqual(localRoom.state.phase, "finished");
+      assert.strictEqual(localRoom.state.winner, "red");
     });
   });
 });
