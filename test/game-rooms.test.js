@@ -3,6 +3,7 @@ import { boot } from "@colyseus/testing";
 import { matchMaker } from "colyseus";
 
 import { createServer, MAX_GAME_ROOMS, precreateGameRooms } from "../src/app.config.js";
+import { gameData } from "../src/db/gameData.js";
 import { CannonballState } from "../src/rooms/schema/MyRoomState.js";
 import {
   ARENA_HEIGHT,
@@ -702,6 +703,118 @@ describe("game rooms pre-creation, capacity cap, and persistence", () => {
       activeRoom = rooms.find((room) => room.roomId === client1.roomId);
       assert.strictEqual(activeRoom.metadata?.phase, "waiting");
       assert.strictEqual(activeRoom.metadata?.playerCount, 1);
+    });
+  });
+
+  describe("accounts, auth, live config & match persistence", () => {
+    beforeEach(() => {
+      gameData.reset();
+    });
+
+    it("issues guest JWT via /api/auth/guest, accepts valid tokens, and rejects invalid tokens", async () => {
+      await precreateGameRooms();
+
+      // Issue a signed guest token using the built-in auth endpoint
+      const authRes = await colyseus.http.post("/api/auth/guest", {
+        body: { displayName: "CaptainRed" },
+      });
+      assert.strictEqual(authRes.statusCode, 200);
+      assert.ok(authRes.data?.token);
+      assert.strictEqual(authRes.data?.player?.displayName, "CaptainRed");
+
+      const { token, player } = authRes.data;
+
+      // Protected /api/players/me endpoint rejects missing token and accepts valid Bearer token
+      await assert.rejects(() => colyseus.http.get("/api/players/me"));
+      const meRes = await colyseus.http.get("/api/players/me", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.strictEqual(meRes.statusCode, 200);
+      assert.strictEqual(meRes.data?.player?.id, player.id);
+
+      // Joining with an invalid token must be rejected
+      await assert.rejects(
+        () => colyseus.sdk.joinOrCreate("game", { token: "not-a-valid-jwt" }),
+        /Invalid authentication token/
+      );
+
+      // Joining with a valid token succeeds and preserves identity
+      const authedClient = await colyseus.sdk.joinOrCreate("game", { token });
+      connectedClients.push(authedClient);
+      await authedClient.waitForInitialState();
+
+      const localRoom = matchMaker.getLocalRoomById(authedClient.roomId);
+      const identity = localRoom.playerIdentities.get(authedClient.sessionId);
+      assert.strictEqual(identity?.playerId, player.id);
+      assert.strictEqual(identity?.displayName, "CaptainRed");
+    });
+
+    it("serves default live config and persists match outcomes into cloud saves & leaderboard", async () => {
+      // Live config endpoint matches MyRoom defaults
+      const configRes = await colyseus.http.get("/api/config");
+      assert.strictEqual(configRes.statusCode, 200);
+      assert.deepStrictEqual(configRes.data, {
+        maxHp: 10,
+        broadsideCooldownMs: 3000,
+        roundWinsToFinish: 2,
+      });
+
+      await precreateGameRooms();
+
+      const redAuth = await colyseus.http.post("/api/auth/guest", {
+        body: { displayName: "RedCaptain" },
+      });
+      const greenAuth = await colyseus.http.post("/api/auth/guest", {
+        body: { displayName: "GreenCaptain" },
+      });
+
+      const redClient = await colyseus.sdk.joinOrCreate("game", { token: redAuth.data.token });
+      connectedClients.push(redClient);
+      const greenClient = await colyseus.sdk.joinOrCreate("game", { token: greenAuth.data.token });
+      connectedClients.push(greenClient);
+      await Promise.all([redClient.waitForInitialState(), greenClient.waitForInitialState()]);
+
+      const localRoom = matchMaker.getLocalRoomById(redClient.roomId);
+      const greenShip = localRoom.state.players.get(greenClient.sessionId);
+
+      // Fast-forward match to final hit for red win
+      localRoom.state.redW = 1;
+      greenShip.hp = 1;
+      localRoom.state.cannonballs.set(
+        "persist_lethal",
+        new CannonballState({
+          id: "persist_lethal",
+          ownerTeam: "red",
+          ownerSessionId: redClient.sessionId,
+          x: greenShip.x,
+          y: greenShip.y,
+          vx: 0,
+          vy: 0,
+          life: 0,
+        })
+      );
+      localRoom.stepSimulation(1 / 60);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      assert.strictEqual(localRoom.state.phase, "finished");
+      assert.strictEqual(localRoom.state.winner, "red");
+      assert.strictEqual(gameData.matches.length, 1);
+
+      const redSave = await gameData.getPlayer(redAuth.data.player.id);
+      const greenSave = await gameData.getPlayer(greenAuth.data.player.id);
+      assert.strictEqual(redSave.wins, 1);
+      assert.strictEqual(redSave.losses, 0);
+      assert.strictEqual(redSave.matchesPlayed, 1);
+      assert.strictEqual(greenSave.wins, 0);
+      assert.strictEqual(greenSave.losses, 1);
+      assert.strictEqual(greenSave.matchesPlayed, 1);
+
+      const lbRes = await colyseus.http.get("/api/leaderboard");
+      assert.strictEqual(lbRes.statusCode, 200);
+      assert.strictEqual(lbRes.data.entries.length, 2);
+      assert.strictEqual(lbRes.data.entries[0].id, redAuth.data.player.id);
+      assert.strictEqual(lbRes.data.entries[0].wins, 1);
+      assert.strictEqual(lbRes.data.entries[1].id, greenAuth.data.player.id);
     });
   });
 });

@@ -1,5 +1,6 @@
-import { Room, CloseCode, ServerError, ErrorCode, matchMaker } from "colyseus";
+import { Room, CloseCode, ServerError, ErrorCode, matchMaker, JWT } from "colyseus";
 import { MyRoomState, ShipState, CannonballState } from "./schema/MyRoomState.js";
+import { DEFAULT_LIVE_CONFIG, gameData } from "../db/gameData.js";
 
 export const ARENA_WIDTH = 1280;
 export const ARENA_HEIGHT = 720;
@@ -38,6 +39,12 @@ function normalizeDegrees(angle) {
   return ((angle % 360) + 360) % 360;
 }
 
+function sanitizeDisplayName(value) {
+  if (typeof value !== "string") return "Guest";
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 32) : "Guest";
+}
+
 export class MyRoom extends Room {
   maxClients = 2;
   autoDispose = false;
@@ -49,10 +56,57 @@ export class MyRoom extends Room {
 
   inputs = new Map();
   cooldownTimers = new Map();
+  playerIdentities = new Map();
   nextCannonballId = 0;
   roundResetTimer = null;
   rewind = null;
   reconnectionSeconds = RECONNECTION_SECONDS;
+  liveConfig = { ...DEFAULT_LIVE_CONFIG };
+  matchRecorded = false;
+
+  /**
+   * Optional guest/token-based authentication (Colyseus 0.18 static `onAuth`).
+   * - If a token is explicitly supplied (via Authorization Bearer header or
+   *   join option `token`), verify it with `@colyseus/auth` `JWT.verify` and
+   *   reject invalid/expired tokens with ErrorCode.AUTH_FAILED.
+   * - If no token is supplied, allow guest join so Playground & unauthenticated
+   *   clients continue to work seamlessly.
+   */
+  static async onAuth(token, options = {}) {
+    const suppliedToken =
+      typeof token === "string" && token.length > 0
+        ? token
+        : (typeof options?.token === "string" ? options.token : undefined);
+
+    if (suppliedToken !== undefined) {
+      if (suppliedToken.trim().length === 0) {
+        throw new ServerError(ErrorCode.AUTH_FAILED, "Invalid authentication token");
+      }
+
+      try {
+        const decoded = await JWT.verify(suppliedToken);
+        const playerId = typeof decoded?.sub === "string" ? decoded.sub : undefined;
+        if (!playerId) {
+          throw new ServerError(ErrorCode.AUTH_FAILED, "Invalid authentication token");
+        }
+        const displayName = sanitizeDisplayName(decoded.displayName || options?.displayName);
+        const isGuest = decoded.isGuest !== false;
+        await gameData.ensurePlayer({ id: playerId, displayName, isGuest });
+        return { playerId, displayName, isGuest };
+      } catch (err) {
+        if (err instanceof ServerError) {
+          throw err;
+        }
+        throw new ServerError(ErrorCode.AUTH_FAILED, "Invalid authentication token");
+      }
+    }
+
+    return {
+      playerId: null,
+      displayName: sanitizeDisplayName(options?.displayName),
+      isGuest: true,
+    };
+  }
 
   messages = {
     yourMessageType: (client, message) => {
@@ -78,6 +132,8 @@ export class MyRoom extends Room {
     }
 
     const roomName = options.roomName || this.roomId;
+    this.liveConfig = await gameData.getLiveConfig();
+    this.matchRecorded = false;
     this.state.roomName = roomName;
     await this.setMetadata(this.buildMetadata());
 
@@ -122,10 +178,18 @@ export class MyRoom extends Room {
       x: spawn.x,
       y: spawn.y,
       angle: spawn.angle,
-      hp: SHIP_MAX_HP,
+      hp: this.liveConfig.maxHp,
       fireLeftReady: true,
       fireRightReady: true,
       alive: true,
+    });
+
+    const authData = client.auth || {};
+    this.playerIdentities.set(client.sessionId, {
+      playerId: authData.playerId || `guest_${client.sessionId}`,
+      displayName: authData.displayName || "Guest",
+      isGuest: authData.isGuest !== false,
+      team,
     });
 
     this.state.players.set(client.sessionId, ship);
@@ -169,6 +233,7 @@ export class MyRoom extends Room {
 
     this.clearCooldownTimers(client.sessionId);
     this.inputs.delete(client.sessionId);
+    this.playerIdentities.delete(client.sessionId);
     this.state.players.delete(client.sessionId);
 
     if (this.state.players.size < 2) {
@@ -191,6 +256,7 @@ export class MyRoom extends Room {
     this.clearRoundResetTimer();
     this.clearAllCooldownTimers();
     this.inputs.clear();
+    this.playerIdentities.clear();
     console.log(`Room ${this.roomId} disposed`);
   }
 
@@ -366,10 +432,27 @@ export class MyRoom extends Room {
     this.clearAllCooldownTimers();
     this.state.cannonballs.clear();
 
-    if (this.state.redW >= WINS_TO_MATCH || this.state.greenW >= WINS_TO_MATCH) {
+    const winsNeeded = this.liveConfig.roundWinsToFinish;
+    if (this.state.redW >= winsNeeded || this.state.greenW >= winsNeeded) {
       this.state.phase = "finished";
-      this.state.winner = this.state.redW >= WINS_TO_MATCH ? "red" : "green";
+      this.state.winner = this.state.redW >= winsNeeded ? "red" : "green";
       this.syncMetadata();
+
+      if (!this.matchRecorded) {
+        this.matchRecorded = true;
+        const participants = Array.from(this.playerIdentities.values());
+        void gameData
+          .recordMatchResult({
+            roomName: this.state.roomName,
+            winnerTeam: this.state.winner,
+            redW: this.state.redW,
+            greenW: this.state.greenW,
+            participants,
+          })
+          .catch((err) => {
+            console.error(`Failed to record match result for ${this.state.roomName}:`, err);
+          });
+      }
       return;
     }
 
@@ -392,7 +475,7 @@ export class MyRoom extends Room {
       ship.x = spawn.x;
       ship.y = spawn.y;
       ship.angle = spawn.angle;
-      ship.hp = SHIP_MAX_HP;
+      ship.hp = this.liveConfig.maxHp;
       ship.fireLeftReady = true;
       ship.fireRightReady = true;
       ship.alive = true;
@@ -436,7 +519,7 @@ export class MyRoom extends Room {
       if (ship) {
         ship[readyField] = true;
       }
-    }, FIRE_COOLDOWN_MS);
+    }, this.liveConfig.broadsideCooldownMs);
 
     this.cooldownTimers.set(key, timer);
   }

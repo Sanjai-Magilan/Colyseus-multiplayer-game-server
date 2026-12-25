@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   defineServer,
   defineRoom,
@@ -6,17 +7,41 @@ import {
   playground,
   createRouter,
   createEndpoint,
+  auth,
+  JWT,
 } from "colyseus";
 
 /**
  * Import your Room files
  */
 import { MyRoom } from "./rooms/MyRoom.js";
+import { gameData } from "./db/gameData.js";
 
 export const MAX_GAME_ROOMS = 4;
 
+/**
+ * Configure JWT signing secret for `@colyseus/auth`.
+ * Always set JWT_SECRET in production; non-production falls back to a local dev secret.
+ */
+export function ensureJwtSecret() {
+  if (!JWT.settings.secret) {
+    if (process.env.JWT_SECRET) {
+      JWT.settings.secret = process.env.JWT_SECRET;
+    } else if (process.env.NODE_ENV !== "production") {
+      JWT.settings.secret = "ships-of-war-dev-jwt-secret";
+    }
+  }
+}
+
 export function createServer() {
+  ensureJwtSecret();
+
   const server = defineServer({
+
+    /**
+     * Structural database adapter (swap with `@colyseus/database` once installed).
+     */
+    database: gameData,
 
     /**
      * Define your room handlers:
@@ -36,6 +61,44 @@ export function createServer() {
       api_hello: createEndpoint("/api/hello", { method: "GET" }, async (ctx) => {
         return { message: "Hello World" };
       }),
+
+      auth_guest: createEndpoint("/api/auth/guest", { method: "POST" }, async (ctx) => {
+        const rawName = ctx.body?.displayName;
+        const displayName =
+          typeof rawName === "string" && rawName.trim().length > 0
+            ? rawName.trim().slice(0, 32)
+            : "Guest";
+        const playerId = `guest_${randomUUID()}`;
+        const player = await gameData.ensurePlayer({
+          id: playerId,
+          displayName,
+          isGuest: true,
+        });
+        const token = await JWT.sign(
+          { sub: player.id, displayName: player.displayName, isGuest: true },
+          { expiresIn: "7d" }
+        );
+        return { token, player };
+      }),
+
+      api_config: createEndpoint("/api/config", { method: "GET" }, async () => {
+        return await gameData.getLiveConfig();
+      }),
+
+      api_leaderboard: createEndpoint("/api/leaderboard", { method: "GET" }, async () => {
+        return { entries: await gameData.getLeaderboard(20) };
+      }),
+
+      api_player_me: createEndpoint(
+        "/api/players/me",
+        { method: "GET", use: [auth.middleware()] },
+        async (ctx) => {
+          const payload = ctx.context.auth;
+          const playerId = payload?.sub;
+          const player = playerId ? await gameData.getPlayer(playerId) : null;
+          return { player };
+        }
+      ),
     }),
 
     /**
