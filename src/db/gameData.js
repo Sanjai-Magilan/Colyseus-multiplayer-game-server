@@ -2,23 +2,34 @@
  * Game data adapter for "Ships of War" (Colyseus 0.18).
  *
  * `@colyseus/database` is not yet installed in this repository, so this module
- * provides an in-memory adapter matching Colyseus 0.18's structural
- * `defineServer({ database: { boot(), shutdown() } })` contract and covering:
+ * provides structural `defineServer({ database: { boot(), shutdown() } })`
+ * adapters covering:
  *   - Player identity & cloud saves (wins, losses, matchesPlayed)
  *   - Match history recording
  *   - Leaderboards
  *   - Live configs (maxHp, broadsideCooldownMs, roundWinsToFinish)
  *
- * When `@colyseus/database` is installed, swap the internal Map stores here
- * (or pass the `@colyseus/database` instance to `defineServer({ database })`)
- * without changing MyRoom's gameplay or persistence hooks.
+ * - Tests (`NODE_ENV === "test"` or Mocha runs) use `InMemoryGameDataAdapter`.
+ * - Non-test runs (dev/prod) use `FileGameDataAdapter` backed by atomic JSON
+ *   writes (`data/game-data.json` or `GAME_DATA_FILE`) so data survives restarts.
+ *
+ * When `@colyseus/database` is installed, swap the adapter passed to
+ * `defineServer({ database })` without changing MyRoom's gameplay or hooks.
  */
+
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
 
 export const DEFAULT_LIVE_CONFIG = Object.freeze({
   maxHp: 10,
   broadsideCooldownMs: 3000,
   roundWinsToFinish: 2,
 });
+
+export const DEFAULT_DATA_FILE = path.resolve(
+  process.cwd(),
+  process.env.GAME_DATA_FILE || "data/game-data.json"
+);
 
 function sanitizeLiveConfigPatch(patch = {}) {
   const next = {};
@@ -32,6 +43,13 @@ function sanitizeLiveConfigPatch(patch = {}) {
     next.roundWinsToFinish = patch.roundWinsToFinish;
   }
   return next;
+}
+
+function isTestRuntime() {
+  return (
+    process.env.NODE_ENV === "test" ||
+    process.argv.some((arg) => arg.includes("mocha"))
+  );
 }
 
 export class InMemoryGameDataAdapter {
@@ -154,4 +172,115 @@ export class InMemoryGameDataAdapter {
   }
 }
 
-export const gameData = new InMemoryGameDataAdapter();
+/**
+ * File-backed adapter using atomic write-to-temp + rename so server restarts
+ * preserve players, match history, leaderboards, and liveConfig.
+ */
+export class FileGameDataAdapter extends InMemoryGameDataAdapter {
+  filePath;
+  writeQueue = Promise.resolve();
+  writeSeq = 0;
+
+  constructor({ filePath = DEFAULT_DATA_FILE } = {}) {
+    super();
+    this.filePath = path.resolve(filePath);
+  }
+
+  async boot() {
+    await mkdir(path.dirname(this.filePath), { recursive: true });
+    try {
+      const raw = await readFile(this.filePath, "utf8");
+      const parsed = JSON.parse(raw);
+
+      this.players.clear();
+      if (parsed && typeof parsed.players === "object" && parsed.players !== null) {
+        const entries = Array.isArray(parsed.players)
+          ? parsed.players
+          : Object.values(parsed.players);
+        for (const record of entries) {
+          if (record && typeof record.id === "string") {
+            this.players.set(record.id, { ...record });
+          }
+        }
+      }
+
+      this.matches = Array.isArray(parsed?.matches) ? parsed.matches : [];
+      this.liveConfig = {
+        ...DEFAULT_LIVE_CONFIG,
+        ...sanitizeLiveConfigPatch(parsed?.liveConfig),
+      };
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+      this.players.clear();
+      this.matches = [];
+      this.liveConfig = { ...DEFAULT_LIVE_CONFIG };
+    }
+    this.booted = true;
+  }
+
+  async shutdown() {
+    await this.writeQueue;
+    this.booted = false;
+  }
+
+  persist() {
+    const snapshot = JSON.stringify(
+      {
+        players: Array.from(this.players.values()),
+        matches: this.matches,
+        liveConfig: this.liveConfig,
+      },
+      null,
+      2
+    );
+
+    const run = async () => {
+      await mkdir(path.dirname(this.filePath), { recursive: true });
+      const tmpPath = `${this.filePath}.${process.pid}.${++this.writeSeq}.tmp`;
+      await writeFile(tmpPath, snapshot, "utf8");
+      await rename(tmpPath, this.filePath);
+    };
+
+    // Keep the queue alive even if one write fails.
+    this.writeQueue = this.writeQueue.then(run, run);
+    return this.writeQueue;
+  }
+
+  async updateLiveConfig(patch) {
+    const updated = await super.updateLiveConfig(patch);
+    await this.persist();
+    return updated;
+  }
+
+  async ensurePlayer(input) {
+    const existed = this.players.has(input?.id);
+    const prevName = existed ? this.players.get(input.id).displayName : undefined;
+    const record = await super.ensurePlayer(input);
+    if (!existed || record.displayName !== prevName) {
+      await this.persist();
+    }
+    return record;
+  }
+
+  async recordMatchResult(result) {
+    const summary = await super.recordMatchResult(result);
+    await this.persist();
+    return summary;
+  }
+
+  reset() {
+    super.reset();
+    void this.persist();
+  }
+}
+
+export function createGameDataAdapter({ filePath = DEFAULT_DATA_FILE, useMemory = isTestRuntime() } = {}) {
+  if (useMemory) {
+    return new InMemoryGameDataAdapter();
+  }
+  return new FileGameDataAdapter({ filePath });
+}
+
+export const gameData = createGameDataAdapter();

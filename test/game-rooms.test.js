@@ -1,9 +1,17 @@
 import assert from "assert";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { boot } from "@colyseus/testing";
-import { matchMaker } from "colyseus";
+import { matchMaker, JWT } from "colyseus";
 
-import { createServer, MAX_GAME_ROOMS, precreateGameRooms } from "../src/app.config.js";
-import { gameData } from "../src/db/gameData.js";
+import {
+  createServer,
+  ensureJwtSecret,
+  MAX_GAME_ROOMS,
+  precreateGameRooms,
+} from "../src/app.config.js";
+import { FileGameDataAdapter, gameData } from "../src/db/gameData.js";
 import { CannonballState } from "../src/rooms/schema/MyRoomState.js";
 import {
   ARENA_HEIGHT,
@@ -815,6 +823,177 @@ describe("game rooms pre-creation, capacity cap, and persistence", () => {
       assert.strictEqual(lbRes.data.entries[0].id, redAuth.data.player.id);
       assert.strictEqual(lbRes.data.entries[0].wins, 1);
       assert.strictEqual(lbRes.data.entries[1].id, greenAuth.data.player.id);
+    });
+
+    it("throws a clear error from ensureJwtSecret() in production when JWT_SECRET is missing", () => {
+      const prevNodeEnv = process.env.NODE_ENV;
+      const prevJwtEnv = process.env.JWT_SECRET;
+      const prevSecret = JWT.settings.secret;
+
+      try {
+        process.env.NODE_ENV = "production";
+        delete process.env.JWT_SECRET;
+        JWT.settings.secret = undefined;
+
+        assert.throws(
+          () => ensureJwtSecret(),
+          /Missing JWT_SECRET environment variable in production/
+        );
+      } finally {
+        if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prevNodeEnv;
+
+        if (prevJwtEnv === undefined) delete process.env.JWT_SECRET;
+        else process.env.JWT_SECRET = prevJwtEnv;
+
+        JWT.settings.secret = prevSecret;
+      }
+    });
+
+    it("preserves authenticated playerIdentities across unconsented reconnect and records final match results", async () => {
+      await precreateGameRooms();
+
+      const p1Auth = await colyseus.http.post("/api/auth/guest", {
+        body: { displayName: "ReconnectWinner" },
+      });
+      const p2Auth = await colyseus.http.post("/api/auth/guest", {
+        body: { displayName: "Opponent" },
+      });
+
+      const p1Client = await colyseus.sdk.joinOrCreate("game", { token: p1Auth.data.token });
+      connectedClients.push(p1Client);
+      const p2Client = await colyseus.sdk.joinOrCreate("game", { token: p2Auth.data.token });
+      connectedClients.push(p2Client);
+      await Promise.all([p1Client.waitForInitialState(), p2Client.waitForInitialState()]);
+
+      const localRoom = matchMaker.getLocalRoomById(p1Client.roomId);
+      const p1SessionId = p1Client.sessionId;
+      const p1Token = p1Client.reconnectionToken;
+
+      // Drop Player 1 without consent
+      if (p1Client.reconnection) {
+        p1Client.reconnection.enabled = false;
+      }
+      await p1Client.leave(false);
+      connectedClients = connectedClients.filter((c) => c !== p1Client);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      assert.strictEqual(localRoom.playerIdentities.size, 2);
+      assert.strictEqual(localRoom.playerIdentities.get(p1SessionId)?.playerId, p1Auth.data.player.id);
+
+      // Reconnect Player 1 and verify identity is neither cleared nor duplicated
+      const p1Reconnected = await colyseus.sdk.reconnect(p1Token);
+      connectedClients.push(p1Reconnected);
+      await p1Reconnected.waitForInitialState();
+
+      assert.strictEqual(p1Reconnected.sessionId, p1SessionId);
+      assert.strictEqual(localRoom.playerIdentities.size, 2);
+      assert.strictEqual(localRoom.playerIdentities.get(p1SessionId)?.playerId, p1Auth.data.player.id);
+
+      // Play match to finish (red/Player 1 wins)
+      const greenShip = localRoom.state.players.get(p2Client.sessionId);
+      localRoom.state.redW = 1;
+      greenShip.hp = 1;
+      localRoom.state.cannonballs.set(
+        "reconnect_lethal",
+        new CannonballState({
+          id: "reconnect_lethal",
+          ownerTeam: "red",
+          ownerSessionId: p1SessionId,
+          x: greenShip.x,
+          y: greenShip.y,
+          vx: 0,
+          vy: 0,
+          life: 0,
+        })
+      );
+      localRoom.stepSimulation(1 / 60);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      assert.strictEqual(localRoom.state.phase, "finished");
+      assert.strictEqual(localRoom.state.winner, "red");
+
+      const p1Me = await colyseus.http.get("/api/players/me", {
+        headers: { Authorization: `Bearer ${p1Auth.data.token}` },
+      });
+      const p2Me = await colyseus.http.get("/api/players/me", {
+        headers: { Authorization: `Bearer ${p2Auth.data.token}` },
+      });
+      assert.strictEqual(p1Me.data.player.wins, 1);
+      assert.strictEqual(p1Me.data.player.losses, 0);
+      assert.strictEqual(p1Me.data.player.matchesPlayed, 1);
+      assert.strictEqual(p2Me.data.player.wins, 0);
+      assert.strictEqual(p2Me.data.player.losses, 1);
+      assert.strictEqual(p2Me.data.player.matchesPlayed, 1);
+
+      const lbRes = await colyseus.http.get("/api/leaderboard");
+      assert.strictEqual(lbRes.data.entries.length, 2);
+      assert.strictEqual(lbRes.data.entries[0].id, p1Auth.data.player.id);
+      assert.strictEqual(lbRes.data.entries[0].wins, 1);
+      assert.strictEqual(lbRes.data.entries[1].id, p2Auth.data.player.id);
+      assert.strictEqual(lbRes.data.entries[1].losses, 1);
+    });
+  });
+
+  describe("file-backed game data persistence", () => {
+    let tempDir;
+
+    afterEach(async () => {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true });
+        tempDir = undefined;
+      }
+    });
+
+    it("reloads players, wins/losses, leaderboard, and liveConfig across a simulated restart", async () => {
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "ships-of-war-data-"));
+      const filePath = path.join(tempDir, "game-data.json");
+
+      // First server lifecycle
+      const adapter1 = new FileGameDataAdapter({ filePath });
+      await adapter1.boot();
+      await adapter1.updateLiveConfig({ maxHp: 12, broadsideCooldownMs: 2500 });
+      await adapter1.ensurePlayer({ id: "p_red", displayName: "RedAce", isGuest: true });
+      await adapter1.ensurePlayer({ id: "p_green", displayName: "GreenAce", isGuest: true });
+      await adapter1.recordMatchResult({
+        roomName: "Room-1",
+        winnerTeam: "red",
+        redW: 2,
+        greenW: 1,
+        participants: [
+          { playerId: "p_red", displayName: "RedAce", team: "red", isGuest: true },
+          { playerId: "p_green", displayName: "GreenAce", team: "green", isGuest: true },
+        ],
+      });
+      await adapter1.shutdown();
+
+      // Simulated restart: fresh adapter instance pointing at the same file
+      const adapter2 = new FileGameDataAdapter({ filePath });
+      await adapter2.boot();
+
+      const config = await adapter2.getLiveConfig();
+      assert.deepStrictEqual(config, {
+        maxHp: 12,
+        broadsideCooldownMs: 2500,
+        roundWinsToFinish: 2,
+      });
+
+      const redPlayer = await adapter2.getPlayer("p_red");
+      const greenPlayer = await adapter2.getPlayer("p_green");
+      assert.strictEqual(redPlayer.wins, 1);
+      assert.strictEqual(redPlayer.losses, 0);
+      assert.strictEqual(redPlayer.matchesPlayed, 1);
+      assert.strictEqual(greenPlayer.wins, 0);
+      assert.strictEqual(greenPlayer.losses, 1);
+      assert.strictEqual(greenPlayer.matchesPlayed, 1);
+
+      const leaderboard = await adapter2.getLeaderboard(10);
+      assert.strictEqual(leaderboard.length, 2);
+      assert.strictEqual(leaderboard[0].id, "p_red");
+      assert.strictEqual(leaderboard[1].id, "p_green");
+      assert.strictEqual(adapter2.matches.length, 1);
+
+      await adapter2.shutdown();
     });
   });
 });

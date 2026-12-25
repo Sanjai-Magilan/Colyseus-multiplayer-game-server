@@ -24,13 +24,17 @@ export const MAX_GAME_ROOMS = 4;
  * Always set JWT_SECRET in production; non-production falls back to a local dev secret.
  */
 export function ensureJwtSecret() {
-  if (!JWT.settings.secret) {
-    if (process.env.JWT_SECRET) {
-      JWT.settings.secret = process.env.JWT_SECRET;
-    } else if (process.env.NODE_ENV !== "production") {
-      JWT.settings.secret = "ships-of-war-dev-jwt-secret";
-    }
+  if (process.env.JWT_SECRET) {
+    JWT.settings.secret = process.env.JWT_SECRET;
+    return;
   }
+  if (JWT.settings.secret) {
+    return;
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("Missing JWT_SECRET environment variable in production.");
+  }
+  JWT.settings.secret = "ships-of-war-dev-jwt-secret";
 }
 
 export function createServer() {
