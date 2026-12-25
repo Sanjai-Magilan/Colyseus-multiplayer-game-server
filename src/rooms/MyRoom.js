@@ -14,7 +14,12 @@ export const CANNONBALL_MAX_LIFE = 8;
 export const FIRE_COOLDOWN_MS = 3000;
 export const ROUND_OVER_DELAY_MS = 1500;
 export const WINS_TO_MATCH = 2;
-const SIMULATION_INTERVAL_MS = 1000 / 60;
+/** Fixed server simulation rate (Hz) used by Colyseus 0.18 `setFixedTimestep`. */
+export const TICK_RATE = 60;
+/** State patch broadcast interval (ms) — 20 Hz snapshots for client interpolation. */
+export const PATCH_RATE_MS = 50;
+/** Built-in Colyseus 0.18 rewind buffer duration (ms) snapshotted per patch. */
+export const REWIND_MAX_MS = 500;
 const DEG_TO_RAD = Math.PI / 180;
 const BROADSIDE_OFFSETS = [-20, 0, 20];
 
@@ -34,12 +39,17 @@ function normalizeDegrees(angle) {
 export class MyRoom extends Room {
   maxClients = 2;
   autoDispose = false;
+  /** Decoupled 20 Hz snapshot broadcasts; clients interpolate between patches. */
+  patchRate = PATCH_RATE_MS;
+  /** Colyseus 0.18: batch outgoing messages/patches produced within a tick into one socket write. */
+  autoBatchMessages = true;
   state = new MyRoomState();
 
   inputs = new Map();
   cooldownTimers = new Map();
   nextCannonballId = 0;
   roundResetTimer = null;
+  rewind = null;
 
   messages = {
     yourMessageType: (client, message) => {
@@ -71,10 +81,23 @@ export class MyRoom extends Room {
     this.onMessage("input", (client, payload) => this.handleInput(client, payload));
     this.onMessage("fire", (client, payload) => this.handleFire(client, payload));
 
-    this.setSimulationInterval((deltaTime) => {
-      const dt = Math.min(deltaTime / 1000, 0.1);
-      this.stepSimulation(dt);
-    }, SIMULATION_INTERVAL_MS);
+    /**
+     * Colyseus 0.18 lag-compensation buffer: automatically records ship
+     * x/y/angle on each broadcast (patchRate cadence). Query past states via
+     * `this.rewind.at(elapsedTimeMs)`. Using `this.rewind.lastSeenBy(sid)` or
+     * SDK `Predict`/`Reconciler` additionally requires switching from JSON
+     * "input" messages to a flat Schema via `this.defineInput(InputSchema)`.
+     */
+    this.rewind = this.allowRewindState({ maxRewindMs: REWIND_MAX_MS });
+    this.rewind.attachAll(this.state.players, { fields: ["x", "y", "angle"] });
+
+    /**
+     * Colyseus 0.18 fixed-timestep accumulator (replaces deprecated
+     * `setSimulationInterval`). Advances simulation in deterministic 1/60s steps.
+     */
+    this.setFixedTimestep((ctx) => {
+      this.stepSimulation(ctx.dt);
+    }, TICK_RATE);
 
     console.log(`Room created: ${roomName}`);
   }

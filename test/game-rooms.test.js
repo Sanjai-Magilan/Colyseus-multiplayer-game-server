@@ -9,8 +9,10 @@ import {
   ARENA_WIDTH,
   CANNONBALL_MAX_LIFE,
   CANNONBALL_SPEED,
+  PATCH_RATE_MS,
   ROUND_OVER_DELAY_MS,
 } from "../src/rooms/MyRoom.js";
+import { createShipsOfWarSync, lerpAngleDeg } from "../client/shipsOfWarClient.js";
 
 const EXPECTED_ROOM_NAMES = ["Room-1", "Room-2", "Room-3", "Room-4"];
 
@@ -480,6 +482,102 @@ describe("game rooms pre-creation, capacity cap, and persistence", () => {
       assert.strictEqual(localRoom.state.redW, 2);
       assert.strictEqual(localRoom.state.phase, "finished");
       assert.strictEqual(localRoom.state.winner, "red");
+    });
+  });
+
+  describe("0.18 game feel (fixed timestep, patch sync, callbacks & round resets)", () => {
+    it("keeps state patches and Callbacks.get() synced consistently across live ticks and round resets", async () => {
+      await precreateGameRooms();
+      const client1 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client1);
+      const client2 = await colyseus.sdk.joinOrCreate("game");
+      connectedClients.push(client2);
+      await Promise.all([client1.waitForInitialState(), client2.waitForInitialState()]);
+
+      const localRoom = matchMaker.getLocalRoomById(client1.roomId);
+      assert.strictEqual(localRoom.patchRate, PATCH_RATE_MS);
+      assert.strictEqual(localRoom.autoBatchMessages, true);
+      assert.ok(localRoom.rewind, "Expected built-in 0.18 Rewind buffer to be attached");
+
+      // Attach the 0.18 client sync helper using Callbacks.get(room)
+      const phases = [];
+      let addedBalls = 0;
+      let removedBalls = 0;
+      const sync = createShipsOfWarSync(client1, {
+        onPhaseChange: (phase) => phases.push(phase),
+        onCannonballAdded: () => { addedBalls += 1; },
+        onCannonballRemoved: () => { removedBalls += 1; },
+      });
+
+      try {
+        // Verify shortest-arc GDevelop degree interpolation across 355 -> 5
+        const midAngle = lerpAngleDeg(355, 5, 0.5);
+        assert.ok(Math.abs(midAngle) < 0.001 || Math.abs(midAngle - 360) < 0.001);
+
+        // Live movement & fire across multiple 20 Hz patches driven by 60 Hz fixed timestep
+        const redShipServer = localRoom.state.players.get(client1.sessionId);
+        const greenShipServer = localRoom.state.players.get(client2.sessionId);
+        const initialX = redShipServer.x;
+        const initialAngle = redShipServer.angle;
+
+        sync.sendInput({ right: true, up: true });
+        sync.sendFire("left");
+
+        await localRoom.waitForNextPatch();
+        await localRoom.waitForNextPatch();
+        await localRoom.waitForNextPatch();
+
+        assert.ok(redShipServer.angle !== initialAngle, "Ship should rotate on fixed timestep");
+        assert.ok(redShipServer.x !== initialX || redShipServer.y !== 360, "Ship should move on fixed timestep");
+        assert.strictEqual(addedBalls, 3, "Callbacks.onAdd should observe all 3 cannonballs");
+
+        // Interpolated visual state should track server targets cleanly
+        const redVisual = sync.ships.get(client1.sessionId);
+        assert.ok(redVisual);
+        assert.ok(Math.abs(redVisual.targetAngle - redShipServer.angle) < 0.5);
+        sync.update(1 / 60);
+
+        // Trigger a round reset and verify patches + Callbacks stay consistent
+        greenShipServer.hp = 1;
+        localRoom.state.cannonballs.set(
+          "patch_lethal",
+          new CannonballState({
+            id: "patch_lethal",
+            ownerTeam: "red",
+            ownerSessionId: client1.sessionId,
+            x: greenShipServer.x,
+            y: greenShipServer.y,
+            vx: 0,
+            vy: 0,
+            life: 0,
+          })
+        );
+        localRoom.stepSimulation(1 / 60);
+        await localRoom.waitForNextPatch();
+
+        assert.ok(phases.includes("round_over"), `Expected round_over in ${JSON.stringify(phases)}`);
+        assert.strictEqual(client1.state.cannonballs.size, 0);
+        assert.ok(removedBalls >= 3, "Callbacks.onRemove should fire when cannonballs clear");
+
+        // Wait for round reset timer and patch broadcast
+        await new Promise((resolve) => setTimeout(resolve, ROUND_OVER_DELAY_MS + 150));
+        await localRoom.waitForNextPatch();
+
+        assert.strictEqual(client1.state.phase, "playing");
+        assert.strictEqual(client1.state.round, 2);
+        assert.strictEqual(client1.state.redW, 1);
+        assert.strictEqual(client1.state.players.get(client1.sessionId)?.x, 200);
+        assert.strictEqual(client1.state.players.get(client1.sessionId)?.y, 360);
+        assert.strictEqual(client1.state.players.get(client1.sessionId)?.angle, 0);
+        assert.strictEqual(client1.state.players.get(client2.sessionId)?.x, 1080);
+        assert.strictEqual(client1.state.players.get(client2.sessionId)?.y, 360);
+        assert.strictEqual(client1.state.players.get(client2.sessionId)?.angle, 180);
+        assert.strictEqual(client1.state.players.get(client2.sessionId)?.hp, 10);
+        assert.strictEqual(sync.ships.get(client1.sessionId)?.x, 200);
+        assert.strictEqual(sync.ships.get(client1.sessionId)?.angle, 0);
+      } finally {
+        sync.dispose();
+      }
     });
   });
 });
